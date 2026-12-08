@@ -7,7 +7,7 @@ import os
 from dotenv import load_dotenv
 import json
 import hashlib
-# load_dotenv()
+load_dotenv()
 
 class TestSMB(unittest.TestCase):
     def setUp(self):
@@ -79,7 +79,7 @@ class TestSMB(unittest.TestCase):
         client = nkSMBClient(server=self.server, share=self.share, username=self.user, password=self.pwd)
         result = client.list_files(path_in_share=self.path_in_share_rules)
         print(result)
-        self.assertTrue(len(result)==4)
+        self.assertEqual(len(result), 5)
         
         excel_path = fr"{self.path_in_share_rules}\{result[0]}"
         

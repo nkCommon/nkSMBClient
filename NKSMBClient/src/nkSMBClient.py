@@ -1,4 +1,6 @@
+import errno
 import json
+import logging
 import os
 import smbclient
 import io
@@ -9,6 +11,7 @@ from io import BytesIO
 from typing import Any, Collection
 from pathlib import PureWindowsPath
 
+logger = logging.getLogger(__name__)
 
 @dataclass
 class FileInfo:
@@ -40,11 +43,10 @@ class nkSMBClient:
         self.username = username
         self.password = password
         self.files = None
-
-        smbclient.ClientConfig(
-            username=self.username,
-            password=self.password
-        )
+        # Credentials are passed on every smbclient call instead of via the
+        # global smbclient.ClientConfig, so several instances with different
+        # users can coexist in one process (smbclient picks the session by username).
+        self._auth = {"username": self.username, "password": self.password}
 
     def _smb_path(self, path_in_share: str) -> str:
         return fr"\\{self.server}\{self.share}\{path_in_share}"
@@ -117,7 +119,7 @@ class nkSMBClient:
             if not recursive:
                 if include_metadata:
                     result = []
-                    for entry in smbclient.scandir(smb_path):
+                    for entry in smbclient.scandir(smb_path, **self._auth):
                         if not _should_include(entry.name):
                             continue
                         if files_only and not entry.is_file():
@@ -127,19 +129,19 @@ class nkSMBClient:
                     return self.files
                 if files_only:
                     result = []
-                    for entry in smbclient.scandir(smb_path):
+                    for entry in smbclient.scandir(smb_path, **self._auth):
                         if _should_include(entry.name) and entry.is_file():
                             result.append(entry.name)
                     self.files = result
                     return self.files
-                self.files = [n for n in smbclient.listdir(smb_path) if _should_include(n)]
+                self.files = [n for n in smbclient.listdir(smb_path, **self._auth) if _should_include(n)]
                 return self.files
 
             # Recursive: walk and collect relative paths (or metadata)
             result = []
 
             def _walk(prefix: str, smb_dir: str, depth: int = 0) -> None:
-                for entry in smbclient.scandir(smb_dir):
+                for entry in smbclient.scandir(smb_dir, **self._auth):
                     if not _should_include(entry.name):
                         continue
                     rel = f"{prefix}{entry.name}" if prefix else entry.name
@@ -159,9 +161,10 @@ class nkSMBClient:
             _walk("", smb_path)
             self.files = result
             return self.files
-        except Exception as e:
-            return []
-        
+        except Exception:
+            logger.exception("list_files failed for %s", self._smb_path(path_in_share))
+            raise
+
     def list_folders(
         self,
         path_in_share: str,
@@ -221,21 +224,21 @@ class nkSMBClient:
         if not recursive:
             if include_metadata:
                 result = []
-                for entry in smbclient.scandir(smb_path):
+                for entry in smbclient.scandir(smb_path, **self._auth):
                     if not _should_include(entry.name) or not entry.is_dir():
                         continue
                     result.append(_entry_info(entry, entry.name))
                 return result
             return [
                 entry.name
-                for entry in smbclient.scandir(smb_path)
+                for entry in smbclient.scandir(smb_path, **self._auth)
                 if _should_include(entry.name) and entry.is_dir()
             ]
 
         result = []
 
         def _walk(prefix: str, smb_dir: str, depth: int = 0) -> None:
-            for entry in smbclient.scandir(smb_dir):
+            for entry in smbclient.scandir(smb_dir, **self._auth):
                 if not _should_include(entry.name) or not entry.is_dir():
                     continue
                 rel = f"{prefix}{entry.name}" if prefix else entry.name
@@ -253,7 +256,7 @@ class nkSMBClient:
 
     def read_bytes(self, file_path_in_share: str) -> bytes:
         smb_path = self._smb_path(file_path_in_share)
-        with smbclient.open_file(smb_path, mode="rb") as f:
+        with smbclient.open_file(smb_path, mode="rb", **self._auth) as f:
             return f.read()
 
     def read_text(self, file_path_in_share: str, encoding="utf-8") -> str:
@@ -280,12 +283,13 @@ class nkSMBClient:
         try:
             text = self.read_text(path_in_share, encoding=encoding)
             return json.loads(text, **json_kwargs)
-        except Exception as e:
-            return None
+        except Exception:
+            logger.exception("read_dict failed for %s", self._smb_path(path_in_share))
+            raise
 
     def read_csv(self, file_path_in_share: str, **kwargs) -> pd.DataFrame:
         smb_path = self._smb_path(file_path_in_share)
-        with smbclient.open_file(smb_path, mode="rb") as f:
+        with smbclient.open_file(smb_path, mode="rb", **self._auth) as f:
             return pd.read_csv(f, **kwargs)
     
     def move_file(
@@ -304,19 +308,22 @@ class nkSMBClient:
         if replace_if_exists:
             try:
                 self.delete_file(target_file_path_in_share)
-            except Exception as e:
-                pass
+            except OSError as e:
+                # smbclient raises SMBOSError (an OSError, not FileNotFoundError)
+                if e.errno != errno.ENOENT:
+                    raise
+                # target doesn't exist: nothing to replace
 
         source_smb_path = self._smb_path(source_file_path_in_share)
         target_smb_path = self._smb_path(target_file_path_in_share)
 
 
         
-        smbclient.rename(source_smb_path, target_smb_path)
+        smbclient.rename(source_smb_path, target_smb_path, **self._auth)
 
     def make_dirs(self, path_in_share: str):
         smb_path = self._smb_path(path_in_share)
-        smbclient.mkdir(smb_path)
+        smbclient.mkdir(smb_path, **self._auth)
 
     def read_excel_from_smb(
         self,
@@ -331,14 +338,14 @@ class nkSMBClient:
         # smbclient.register_session(server, username=username, password=password)
         smb_path = self._smb_path(path_in_share)
 
-        with smbclient.open_file(smb_path, mode="rb") as f:
+        with smbclient.open_file(smb_path, mode="rb", **self._auth) as f:
             data = f.read()
 
         return pd.read_excel(BytesIO(data), sheet_name=sheet_name, **pd_kwargs)        
     
     def download_file(self, file_path_in_share: str, local_file_path: str):
         smb_path = self._smb_path(file_path_in_share)
-        with smbclient.open_file(smb_path, mode="rb") as f:
+        with smbclient.open_file(smb_path, mode="rb", **self._auth) as f:
             data = f.read()
 
         with open(local_file_path, "wb") as f:
@@ -352,12 +359,12 @@ class nkSMBClient:
             parent = str(PureWindowsPath(smb_file_path_in_share).parent)
             if parent:
                 parent_smb_path = self._smb_path(parent)
-                smbclient.makedirs(parent_smb_path, exist_ok=True)
+                smbclient.makedirs(parent_smb_path, exist_ok=True, **self._auth)
         
         with open(local_file, "rb") as f:
             data = f.read()
 
-        with smbclient.open_file(smb_path, mode="wb") as f:
+        with smbclient.open_file(smb_path, mode="wb", **self._auth) as f:
             f.write(data)
 
     def save_dict(
@@ -383,27 +390,26 @@ class nkSMBClient:
             parent = os.path.dirname(path_in_share)
             if parent:
                 parent_smb_path = self._smb_path(parent)
-                smbclient.makedirs(parent_smb_path, exist_ok=True)
+                smbclient.makedirs(parent_smb_path, exist_ok=True, **self._auth)
         text = json.dumps(data, **json_kwargs)
         smb_path = self._smb_path(path_in_share)
-        with smbclient.open_file(smb_path, mode="w", encoding=encoding) as f:
+        with smbclient.open_file(smb_path, mode="w", encoding=encoding, **self._auth) as f:
             f.write(text)
 
 
     def delete_file(self, smb_file_path_in_share: str):
         smb_path = self._smb_path(smb_file_path_in_share)
-        smbclient.remove(smb_path)
+        smbclient.remove(smb_path, **self._auth)
     
     
     def delete_directory(self, smb_dir_path_in_share: str):
-        smb_path = self._smb_path(smb_dir_path_in_share)
+        self._delete_tree(self._smb_path(smb_dir_path_in_share))
 
-        for entry in smbclient.listdir(smb_path):
-            full_path = os.path.join(smb_path, entry)
-
-            if smbclient.path.isdir(full_path):
-                self.delete_directory(full_path)
+    def _delete_tree(self, smb_path: str):
+        for entry in smbclient.scandir(smb_path, **self._auth):
+            if entry.is_dir():
+                self._delete_tree(entry.path)
             else:
-                smbclient.remove(full_path)
+                smbclient.remove(entry.path, **self._auth)
 
-        smbclient.rmdir(smb_path)
+        smbclient.rmdir(smb_path, **self._auth)

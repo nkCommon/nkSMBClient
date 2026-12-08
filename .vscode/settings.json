@@ -16,6 +16,7 @@
         "~/.copilot/skills": true,
         "~/.claude/skills": true,
         "~/.vscode/extensions/synapsevscode.synapse-1.25.0/copilot/skills": true,
-        "~/.vscode/extensions/synapsevscode.synapse-1.26.0/copilot/skills": true
+        "~/.vscode/extensions/synapsevscode.synapse-1.26.0/copilot/skills": true,
+        "~/.vscode/extensions/synapsevscode.synapse-1.28.0/copilot/skills": true
     }
 }
